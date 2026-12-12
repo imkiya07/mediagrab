@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MediaGrab — Downloader + Content Generator</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">⬇️</div>
+    <div>
+      <h1>MediaGrab</h1>
+      <p>Download product media + generate posts in seconds</p>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="tabs" role="tablist">
+    <button class="tab active" data-tab="download" role="tab">⬇️ Downloader</button>
+    <button class="tab" data-tab="generate" role="tab">✍️ Generator</button>
+  </div>
+
+  <!-- ======================= DOWNLOADER ======================= -->
+  <section id="tab-download" class="panel active">
+    <div class="card">
+      <label for="urlInput">Product / video link</label>
+      <div class="url-row">
+        <input id="urlInput" type="url" inputmode="url" placeholder="Paste a link from AliExpress, Alibaba, Temu, Etsy, Amazon, Walmart or YouTube…">
+        <button id="extractBtn" class="btn primary">Extract media</button>
+      </div>
+      <p class="hint">Supported: AliExpress · Alibaba · Temu · Etsy · Amazon · Walmart · YouTube</p>
+      <div id="extractStatus" class="status" hidden></div>
+    </div>
+
+    <div id="results" hidden>
+      <div class="card">
+        <div class="results-head">
+          <div>
+            <span id="platformBadge" class="badge"></span>
+            <h2 id="pageTitle"></h2>
+          </div>
+          <button id="downloadAllBtn" class="btn secondary" hidden>⬇️ Download all images</button>
+        </div>
+        <h3 id="imagesHead" class="subhead" hidden>Images</h3>
+        <div id="imageGrid" class="grid"></div>
+        <h3 id="videosHead" class="subhead" hidden>Videos</h3>
+        <div id="videoList" class="video-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= GENERATOR ======================= -->
+  <section id="tab-generate" class="panel">
+    <div class="card">
+      <div class="form-grid">
+        <div class="field full">
+          <label for="gName">Product name *</label>
+          <input id="gName" type="text" placeholder="e.g. Foldable Food Warming Mat">
+        </div>
+        <div class="field">
+          <label for="gPrice">Price</label>
+          <input id="gPrice" type="text" placeholder="e.g. $49.99 / ৳1,250">
+        </div>
+        <div class="field">
+          <label for="gPlatform">Platform</label>
+          <select id="gPlatform">
+            <option value="facebook">Facebook</option>
+            <option value="tiktok">TikTok</option>
+            <option value="instagram">Instagram</option>
+            <option value="youtube">YouTube</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="gLanguage">Language</label>
+          <select id="gLanguage">
+            <option value="en">English</option>
+            <option value="bn">বাংলা (Bengali)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="gTone">Tone</label>
+          <select id="gTone">
+            <option value="friendly">Friendly</option>
+            <option value="excited">Excited</option>
+            <option value="professional">Professional</option>
+            <option value="urgent">Urgent / Sale</option>
+          </select>
+        </div>
+        <div class="field full">
+          <label for="gBenefits">Key benefits (comma separated)</label>
+          <textarea id="gBenefits" rows="2" placeholder="e.g. Keeps food warm for hours, Foldable &amp; space-saving, Easy to clean"></textarea>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button id="generateBtn" class="btn primary">✨ Generate</button>
+        <button id="regenBtn" class="btn secondary" hidden>🔄 Regenerate — fresh version</button>
+      </div>
+      <div id="genStatus" class="status" hidden></div>
+    </div>
+
+    <div id="genResults" hidden>
+      <div class="card">
+        <h3 class="subhead">Title options (tap to copy)</h3>
+        <div id="titleList" class="title-list"></div>
+      </div>
+      <div class="card">
+        <div class="copy-head"><h3 class="subhead">Post caption</h3><button class="btn small copy-btn" data-copy="captionOut">📋 Copy</button></div>
+        <pre id="captionOut" class="output"></pre>
+      </div>
+      <div class="card">
+        <div class="copy-head"><h3 class="subhead">Product description</h3><button class="btn small copy-btn" data-copy="descOut">📋 Copy</button></div>
+        <pre id="descOut" class="output"></pre>
+      </div>
+      <div class="card">
+        <div class="copy-head"><h3 class="subhead">Hashtags</h3><button class="btn small copy-btn" data-copy="tagsOut">📋 Copy</button></div>
+        <pre id="tagsOut" class="output tags"></pre>
+      </div>
+    </div>
+  </section>
+
+  <footer class="foot">
+    MediaGrab · Downloads come straight from the source sites — some marketplaces block automatic fetching; YouTube is the most reliable.
+  </footer>
+</main>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
