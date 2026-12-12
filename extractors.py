@@ -383,6 +383,90 @@ def _amazon_asin_fallback(url: str, sess):
 
 
 # --------------------------------------------------------------------------
+# Amazon fallback 2: Jina Reader. When Amazon walls off the direct fetch,
+# the public reader service at r.jina.ai fetches the page from its own
+# infrastructure and returns it as markdown text — including the real
+# gallery image URLs on m.media-amazon.com. Image IDs can be upgraded to
+# the large _AC_SL1500_ variant (verified live 2026-12-12).
+# --------------------------------------------------------------------------
+
+_AMAZON_JINA_IMG_RE = re.compile(
+    r"https://m\.media-amazon\.com/images/I/[^\s)\"'\\<>]+"
+)
+_AMAZON_IMG_ID_RE = re.compile(r"/images/I/([A-Za-z0-9+\-]+)")
+
+
+def _fetch_via_jina(url: str, sess):
+    """Fetch a page's text through the Jina Reader proxy; None on failure."""
+    try:
+        resp = sess.get(
+            "https://r.jina.ai/" + url,
+            headers={"Accept": "text/plain", "User-Agent": UA},
+            timeout=45,
+        )
+    except requests.RequestException:
+        return None
+    if resp.status_code != 200:
+        return None
+    text = resp.text or ""
+    return text if text.strip() else None
+
+
+def _parse_amazon_jina(text: str):
+    """Parse Jina Reader markdown of an Amazon page into a result dict.
+
+    Returns None when the text carries no usable product images.
+    """
+    title = None
+    m = re.search(r"^Title:\s*(.+)$", text, re.M)
+    if m and m.group(1).strip():
+        title = m.group(1).strip()[:200]
+    if not title:
+        m = re.search(r"^#\s+(.+)$", text, re.M)
+        if m and m.group(1).strip():
+            title = m.group(1).strip()[:200]
+
+    images = []
+    seen_ids = set()
+    for raw in _AMAZON_JINA_IMG_RE.findall(text):
+        if ".svg" in raw.lower():
+            continue
+        if _is_junk_image(raw):
+            continue
+        id_match = _AMAZON_IMG_ID_RE.search(raw)
+        if not id_match:
+            continue
+        image_id = id_match.group(1)
+        if image_id in seen_ids:
+            continue
+        seen_ids.add(image_id)
+        images.append({
+            "url": f"https://m.media-amazon.com/images/I/{image_id}"
+                   "._AC_SL1500_.jpg",
+            "kind": "image",
+        })
+        if len(images) >= MAX_IMAGES:
+            break
+    if not images:
+        return None
+    return {
+        "platform": "amazon",
+        "page_title": title,
+        "images": images,
+        "videos": [],
+        "via": "jina-reader",
+        "note": "Amazon blocked the direct fetch — images loaded via a reader service.",
+    }
+
+
+def _amazon_jina_fallback(url: str, sess):
+    text = _fetch_via_jina(url, sess)
+    if text is None:
+        return None
+    return _parse_amazon_jina(text)
+
+
+# --------------------------------------------------------------------------
 # AliExpress fallback: the server-fetched desktop page is often a reduced
 # version (title + og:image only). The mobile page and a mobile-UA fetch
 # frequently carry the full gallery + product video — merge all variants.
@@ -438,7 +522,7 @@ def fetch_marketplace(url: str, platform: str, session=None) -> dict:
 
     Fallbacks (only when the primary path fails or returns thin media):
     AliExpress merges mobile-page variants; Amazon falls back to the
-    ASIN main image.
+    ASIN main image, then to a reader-service (Jina) copy of the page.
     """
     sess = session or requests.Session()
     result = None
@@ -454,11 +538,21 @@ def fetch_marketplace(url: str, platform: str, session=None) -> dict:
             result = _aliexpress_merged(url, sess, result)
         if result is None:
             raise primary_error
-    elif result is None and platform == "amazon":
-        fallback = _amazon_asin_fallback(url, sess)
-        if fallback is not None:
-            return fallback
-        raise primary_error
+    elif platform == "amazon":
+        if result is None:
+            fallback = _amazon_asin_fallback(url, sess)
+            if fallback is None:
+                fallback = _amazon_jina_fallback(url, sess)
+            if fallback is not None:
+                return fallback
+            raise primary_error
+        if not result["images"]:
+            # The page parsed but carried no images — try the reader
+            # copy; keep any videos the primary fetch did find.
+            jina = _amazon_jina_fallback(url, sess)
+            if jina is not None:
+                jina["videos"] = result["videos"]
+                return jina
     elif result is None:
         raise primary_error
 
