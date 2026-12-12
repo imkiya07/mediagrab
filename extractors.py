@@ -290,11 +290,11 @@ def extract_from_html(html: str, page_url: str = "") -> dict:
     return {"page_title": title, "images": images, "videos": videos}
 
 
-def fetch_marketplace(url: str, platform: str, session=None) -> dict:
-    """Fetch a marketplace page and extract media. Raises ExtractError."""
-    sess = session or requests.Session()
+def _fetch_once(url: str, platform: str, sess, headers=None) -> dict:
+    """One fetch + parse of a marketplace page. Raises ExtractError."""
     try:
-        resp = sess.get(url, headers=HEADERS, timeout=20, allow_redirects=True)
+        resp = sess.get(url, headers=headers or HEADERS, timeout=20,
+                        allow_redirects=True)
     except requests.RequestException:
         raise ExtractError(BLOCK_MESSAGES.get(platform, "Could not fetch that page. Try again later."))
     if resp.status_code in (403, 429, 503) or resp.status_code >= 400:
@@ -309,7 +309,161 @@ def fetch_marketplace(url: str, platform: str, session=None) -> dict:
             BLOCK_MESSAGES.get(platform, "No downloadable media found on that page.")
             + " (No images could be read from the page.)"
         )
+    return result
+
+
+# --------------------------------------------------------------------------
+# Amazon fallback: ASIN main-image (Amazon blocks the full page hard, but
+# the per-ASIN image on its media CDN follows a well-known URL pattern)
+# --------------------------------------------------------------------------
+
+_ASIN_RE = re.compile(r"/(?:dp|gp/product|product)/([A-Z0-9]{10})(?:[/?]|$)")
+_AMAZON_MIN_IMAGE_BYTES = 3000  # smaller than this = "no image" placeholder
+
+
+def _amazon_asin(url: str):
+    m = _ASIN_RE.search(url or "")
+    return m.group(1) if m else None
+
+
+def _amazon_asin_image(asin: str, sess):
+    """Return the ASIN's main-image URL if it really exists, else None.
+
+    Amazon answers a tiny placeholder file for ASINs without an image,
+    so a valid hit needs HTTP 200, an image content-type, and a body
+    bigger than a few KB.
+    """
+    img_url = (
+        f"https://images-na.ssl-images-amazon.com/images/P/{asin}"
+        ".01._SCLZZZZZZZ_.jpg"
+    )
+    try:
+        resp = sess.get(img_url, headers=HEADERS, timeout=15, stream=True)
+    except requests.RequestException:
+        return None
+    try:
+        if resp.status_code != 200:
+            return None
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if not ctype.startswith("image/"):
+            return None
+        length = resp.headers.get("Content-Length")
+        if length is not None:
+            try:
+                if int(length) < _AMAZON_MIN_IMAGE_BYTES:
+                    return None
+            except (TypeError, ValueError):
+                pass
+        else:
+            # No length header: read a prefix — placeholders end way
+            # before the first full chunk.
+            chunk = next(resp.iter_content(chunk_size=4096), b"")
+            if len(chunk) < _AMAZON_MIN_IMAGE_BYTES:
+                return None
+        return img_url
+    finally:
+        resp.close()
+
+
+def _amazon_asin_fallback(url: str, sess):
+    asin = _amazon_asin(url)
+    if not asin:
+        return None
+    img_url = _amazon_asin_image(asin, sess)
+    if not img_url:
+        return None
+    return {
+        "platform": "amazon",
+        "page_title": f"Amazon product {asin}",
+        "images": [{"url": img_url, "kind": "image"}],
+        "videos": [],
+        "via": "asin-image",
+        "note": "Amazon blocked the full page — showing the main product image only.",
+    }
+
+
+# --------------------------------------------------------------------------
+# AliExpress fallback: the server-fetched desktop page is often a reduced
+# version (title + og:image only). The mobile page and a mobile-UA fetch
+# frequently carry the full gallery + product video — merge all variants.
+# --------------------------------------------------------------------------
+
+_MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+    "Mobile/15E148 Safari/604.1"
+)
+
+_ALIEXPRESS_ITEM_RE = re.compile(r"/item/(\d+)(?:\.html)?(?:[/?#]|$)")
+
+
+def _aliexpress_item_id(url: str):
+    m = _ALIEXPRESS_ITEM_RE.search(url or "")
+    return m.group(1) if m else None
+
+
+def _merge_media_results(base, extra):
+    if base is None:
+        return extra
+    if extra is None:
+        return base
+    return {
+        "page_title": base.get("page_title") or extra.get("page_title"),
+        "images": _dedupe(base["images"] + extra["images"])[:MAX_IMAGES],
+        "videos": _dedupe(base["videos"] + extra["videos"]),
+    }
+
+
+def _aliexpress_merged(url: str, sess, base):
+    """Fetch the mobile variants of an AliExpress item and merge media."""
+    merged = base
+    variants = []
+    item_id = _aliexpress_item_id(url)
+    if item_id:
+        variants.append((f"https://m.aliexpress.com/item/{item_id}.html", None))
+    mobile_headers = dict(HEADERS)
+    mobile_headers["User-Agent"] = _MOBILE_UA
+    variants.append((url, mobile_headers))
+    for v_url, v_headers in variants:
+        try:
+            extra = _fetch_once(v_url, "aliexpress", sess, headers=v_headers)
+        except ExtractError:
+            continue
+        merged = _merge_media_results(merged, extra)
+    return merged
+
+
+def fetch_marketplace(url: str, platform: str, session=None) -> dict:
+    """Fetch a marketplace page and extract media. Raises ExtractError.
+
+    Fallbacks (only when the primary path fails or returns thin media):
+    AliExpress merges mobile-page variants; Amazon falls back to the
+    ASIN main image.
+    """
+    sess = session or requests.Session()
+    result = None
+    primary_error = None
+    try:
+        result = _fetch_once(url, platform, sess)
+    except ExtractError as e:
+        primary_error = e
+
+    if platform == "aliexpress":
+        thin = result is None or (len(result["images"]) < 3 and not result["videos"])
+        if thin:
+            result = _aliexpress_merged(url, sess, result)
+        if result is None:
+            raise primary_error
+    elif result is None and platform == "amazon":
+        fallback = _amazon_asin_fallback(url, sess)
+        if fallback is not None:
+            return fallback
+        raise primary_error
+    elif result is None:
+        raise primary_error
+
     result["platform"] = platform
+    result.setdefault("via", "direct")
     return result
 
 
@@ -360,6 +514,130 @@ def _fetch_youtube_info(url: str):
     return None
 
 
+# --------------------------------------------------------------------------
+# YouTube fallback: public Invidious instances. yt-dlp is blocked from
+# datacenter IPs no matter the player client, but Invidious instances run
+# on other IPs and expose a simple JSON API. Instances come and go, so
+# try several in order and move on fast.
+# --------------------------------------------------------------------------
+
+INVIDIOUS_INSTANCES = (
+    "yewtu.be",
+    "inv.nadeko.net",
+    "invidious.nerdvpn.de",
+    "invidious.jing.rocks",
+    "invidious.privacyredirect.com",
+)
+
+_VIDEO_ID_RE = re.compile(
+    r"(?:/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})"
+)
+
+
+def _youtube_video_id(url: str):
+    """Extract the 11-char video ID from any YouTube URL form, or None."""
+    if not url:
+        return None
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        vid = parsed.path.strip("/").split("/")[0]
+        return vid if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid or "") else None
+    from urllib.parse import parse_qs
+    v = (parse_qs(parsed.query).get("v") or [None])[0]
+    if v and re.fullmatch(r"[A-Za-z0-9_-]{11}", v):
+        return v
+    m = _VIDEO_ID_RE.search(parsed.path or "")
+    return m.group(1) if m else None
+
+
+def _absolutise(url: str, base: str) -> str:
+    if url and url.startswith("/"):
+        return base + url
+    return url
+
+
+def _invidious_result(data: dict, base: str):
+    """Shape an Invidious /api/v1/videos response into our result dict.
+
+    Returns None when the response carries no playable stream URLs.
+    """
+    videos = []
+    # formatStreams are progressive (audio+video) — list them first.
+    for f in data.get("formatStreams") or []:
+        u = f.get("url")
+        if not u:
+            continue
+        mime = (f.get("mimeType") or "").lower()
+        ext = "mp4" if "mp4" in mime else ("webm" if "webm" in mime else None)
+        if not ext:
+            continue
+        videos.append({
+            "url": _absolutise(u, base),
+            "quality": f.get("quality") or f.get("resolution") or ext,
+            "ext": ext,
+        })
+    # adaptiveFormats video-only mp4s (higher resolutions, no audio track).
+    for f in data.get("adaptiveFormats") or []:
+        u = f.get("url")
+        if not u:
+            continue
+        mime = (f.get("type") or f.get("mimeType") or "").lower()
+        if not mime.startswith("video/mp4"):
+            continue
+        res = f.get("resolution") or ""
+        videos.append({
+            "url": _absolutise(u, base),
+            "quality": (res + " · video only") if res else "video only",
+            "ext": "mp4",
+        })
+    if not videos:
+        return None
+
+    images = []
+    thumbs = sorted(data.get("videoThumbnails") or [],
+                    key=lambda t: (t.get("width") or 0), reverse=True)
+    for t in thumbs[:4]:
+        if t.get("url"):
+            images.append({"url": _absolutise(t["url"], base), "kind": "thumbnail"})
+
+    return {
+        "platform": "youtube",
+        "page_title": data.get("title"),
+        "images": _dedupe(images),
+        "videos": videos[:12],
+        "via": "invidious",
+    }
+
+
+def _fetch_invidious(url: str):
+    """Try each Invidious instance's API in order; return result or None."""
+    video_id = _youtube_video_id(url)
+    if not video_id:
+        return None
+    for host in INVIDIOUS_INSTANCES:
+        base = f"https://{host}"
+        try:
+            resp = requests.get(
+                f"{base}/api/v1/videos/{video_id}",
+                headers=HEADERS, timeout=10,
+            )
+        except requests.RequestException:
+            continue
+        if resp.status_code != 200:
+            continue
+        try:
+            data = resp.json()
+        except ValueError:
+            continue
+        if not isinstance(data, dict) or data.get("error"):
+            continue
+        result = _invidious_result(data, base)
+        if result is not None:
+            return result
+    return None
+
+
 def extract_youtube(url: str) -> dict:
     try:
         import yt_dlp  # noqa: F401
@@ -367,6 +645,10 @@ def extract_youtube(url: str) -> dict:
         raise ExtractError("yt-dlp is not installed on the server.")
     info = _fetch_youtube_info(url)
     if not info:
+        # yt-dlp is walled off from this server's IP — try Invidious.
+        fallback = _fetch_invidious(url)
+        if fallback is not None:
+            return fallback
         raise ExtractError(BLOCK_MESSAGES["youtube"])
 
     videos = []
@@ -403,6 +685,7 @@ def extract_youtube(url: str) -> dict:
         "page_title": info.get("title"),
         "images": _dedupe(images),
         "videos": videos,
+        "via": "direct",
     }
 
 
