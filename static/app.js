@@ -34,6 +34,63 @@ function downloadHref(mediaUrl, name) {
   return "/api/download?url=" + encodeURIComponent(mediaUrl) + "&name=" + encodeURIComponent(name);
 }
 
+// ---------- save / share ----------
+function showToast(msg, kind) {
+  let t = document.getElementById("toast");
+  if (!t) { t = document.createElement("div"); t.id = "toast"; document.body.appendChild(t); }
+  t.textContent = msg;
+  t.className = "toast" + (kind === "error" ? " error" : "");
+  t.hidden = false;
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => { t.hidden = true; }, 3600);
+}
+function mimeFromName(name) {
+  const ext = (name.split(".").pop() || "").toLowerCase();
+  return { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp",
+           gif: "image/gif", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime",
+           m4v: "video/mp4" }[ext] || "";
+}
+function triggerBlobDownload(blob, name) {
+  const a = document.createElement("a");
+  const href = URL.createObjectURL(blob);
+  a.href = href; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 4000);
+}
+async function shareBlob(blob, name) {
+  const file = new File([blob], name, { type: blob.type || mimeFromName(name) });
+  let canShareFiles = false;
+  try { canShareFiles = !!(navigator.canShare && navigator.canShare({ files: [file] })); }
+  catch (e) { canShareFiles = false; }
+  if (canShareFiles) {
+    try { await navigator.share({ files: [file] }); return; }
+    catch (e) { if (e && e.name === "AbortError") return; /* other errors: fall back to download */ }
+  }
+  triggerBlobDownload(blob, name);
+  showToast("Share not supported here — file downloaded instead");
+}
+async function shareMedia(mediaUrl, name, btn) {
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = "⏳ Preparing…";
+  try {
+    const resp = await fetch(downloadHref(mediaUrl, name));
+    if (!resp.ok) throw new Error("fetch failed");
+    const blob = await resp.blob();
+    await shareBlob(blob, name);
+  } catch (e) {
+    showToast("⚠️ Couldn't fetch the file for sharing — try Download instead.", "error");
+  } finally {
+    btn.disabled = false; btn.textContent = old;
+  }
+}
+function buildShareButton(mediaUrl, name, className) {
+  const b = document.createElement("button");
+  b.className = className;
+  b.textContent = "📤 Save / Share";
+  b.addEventListener("click", () => shareMedia(mediaUrl, name, b));
+  return b;
+}
+
 // ---------- downloader ----------
 const urlInput = document.getElementById("urlInput");
 const extractBtn = document.getElementById("extractBtn");
@@ -94,7 +151,9 @@ function renderResults(data) {
     const panel = buildCleanPanel(img.url, "image");
     panel.hidden = true;
     wm.addEventListener("click", () => { panel.hidden = !panel.hidden; });
-    div.appendChild(im); div.appendChild(a); div.appendChild(wm); div.appendChild(panel);
+    div.appendChild(im); div.appendChild(a);
+    div.appendChild(buildShareButton(img.url, name, "share-btn"));
+    div.appendChild(wm); div.appendChild(panel);
     grid.appendChild(div);
   });
 
@@ -105,9 +164,10 @@ function renderResults(data) {
     row.className = "video-row";
     const q = document.createElement("span");
     q.className = "q"; q.textContent = "🎬 " + (v.quality || "video") + " · " + (v.ext || "mp4");
+    const vname = "video-" + (v.quality || i) + "." + (v.ext || "mp4");
     const a = document.createElement("a");
     a.className = "dl"; a.textContent = "⬇️ Download";
-    a.href = downloadHref(v.url, "video-" + (v.quality || i) + "." + (v.ext || "mp4"));
+    a.href = downloadHref(v.url, vname);
     const wm = document.createElement("button");
     wm.className = "btn small"; wm.textContent = "🧽 Watermark সরাও / Remove";
     const wrap = document.createElement("div");
@@ -115,7 +175,9 @@ function renderResults(data) {
     const panel = buildCleanPanel(v.url, "video");
     panel.hidden = true;
     wm.addEventListener("click", () => { panel.hidden = !panel.hidden; });
-    row.appendChild(q); row.appendChild(a); row.appendChild(wm);
+    row.appendChild(q); row.appendChild(a);
+    row.appendChild(buildShareButton(v.url, vname, "btn small"));
+    row.appendChild(wm);
     wrap.appendChild(row); wrap.appendChild(panel);
     vlist.appendChild(wrap);
   });
@@ -187,12 +249,19 @@ function buildCleanPanel(mediaUrl, mediaType) {
   out.className = "dl clean-out";
   out.textContent = "⬇️ Download cleaned file";
   out.hidden = true;
-  btnRow.appendChild(btn); btnRow.appendChild(status); btnRow.appendChild(out);
+  const shareOut = document.createElement("button");
+  shareOut.className = "btn small clean-share";
+  shareOut.textContent = "📤 Save / Share";
+  shareOut.hidden = true;
+  shareOut.addEventListener("click", () => { if (out._blob) shareBlob(out._blob, out.download || "mediagrab-clean"); });
+  btnRow.appendChild(btn); btnRow.appendChild(status); btnRow.appendChild(out); btnRow.appendChild(shareOut);
   panel.appendChild(btnRow);
 
   btn.addEventListener("click", async () => {
     btn.disabled = true;
     out.hidden = true;
+    shareOut.hidden = true;
+    out._blob = null;
     status.textContent = "⏳ Processing on the server — this can take a minute…";
     try {
       const resp = await fetch("/api/clean", {
@@ -217,7 +286,9 @@ function buildCleanPanel(mediaUrl, mediaType) {
       if (out.href && out.href.startsWith("blob:")) URL.revokeObjectURL(out.href);
       out.href = URL.createObjectURL(blob);
       out.download = mediaType === "video" ? "mediagrab-clean.mp4" : "mediagrab-clean.png";
+      out._blob = blob;
       out.hidden = false;
+      shareOut.hidden = false;
       status.textContent = "✅ Done";
     } catch (e) {
       status.textContent = "⚠️ Cleaning failed. Try again.";
