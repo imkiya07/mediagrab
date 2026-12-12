@@ -1,11 +1,15 @@
 """MediaGrab — media downloader + content generator for e-commerce work."""
+import os
 import random
 import re
+import shutil
+import tempfile
 from urllib.parse import urlparse
 
 import requests
-from flask import Flask, Response, jsonify, render_template, request, stream_with_context
+from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 
+import cleaner
 import extractors
 from generator import generate
 
@@ -25,7 +29,13 @@ def healthz():
         version = yt_dlp.version.__version__
     except Exception:
         version = None
-    return jsonify({"ok": True, "service": "mediagrab", "yt_dlp": version})
+    try:
+        import imageio_ffmpeg
+        ffmpeg_ok = bool(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception:
+        ffmpeg_ok = False
+    return jsonify({"ok": True, "service": "mediagrab", "yt_dlp": version,
+                    "ffmpeg": ffmpeg_ok})
 
 
 @app.get("/")
@@ -93,6 +103,51 @@ def api_download():
             upstream.close()
 
     return Response(stream_with_context(gen()), headers=headers)
+
+
+@app.post("/api/clean")
+def api_clean():
+    """Remove a watermark: download the media, run ffmpeg, return the file.
+
+    Body: {media_url, media_type?: video|image,
+           region?: preset name | {x,y,w,h} (percent),
+           w_pct?, h_pct?, mode?: delogo|crop}
+    """
+    data = request.get_json(silent=True) or {}
+    try:
+        url = cleaner.validate_media_url(data.get("media_url") or data.get("url") or "")
+        media_type = cleaner.infer_media_type(url, data.get("media_type"))
+        mode = (data.get("mode") or "delogo").strip().lower()
+        if mode not in ("delogo", "crop"):
+            raise cleaner.CleanError("Mode must be 'delogo' or 'crop'.")
+        box = cleaner.resolve_region(data.get("region"), data.get("w_pct"),
+                                     data.get("h_pct"))
+        if mode == "crop" and box.get("preset") is None:
+            raise cleaner.CleanError(
+                "Crop mode needs a corner preset — for a custom box use Delogo mode.")
+    except cleaner.CleanError as e:
+        return jsonify({"error": str(e)}), e.status
+
+    tmpdir = tempfile.mkdtemp(prefix="mediagrab-clean-")
+    try:
+        suffix = os.path.splitext(urlparse(url).path)[1][:8] or ".bin"
+        in_path = os.path.join(tmpdir, "input" + suffix)
+        out_name = cleaner.output_name(media_type, url)
+        out_path = os.path.join(tmpdir, out_name)
+        cleaner.fetch_media(url, in_path)
+        cleaner.process_media(in_path, out_path, media_type, box, mode)
+    except cleaner.CleanError as e:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return jsonify({"error": str(e)}), e.status
+    except Exception:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return jsonify({"error": "Cleaning failed unexpectedly. Try again."}), 500
+
+    mimetype = "video/mp4" if media_type == "video" else None
+    resp = send_file(out_path, as_attachment=True, download_name=out_name,
+                     mimetype=mimetype)
+    resp.call_on_close(lambda: shutil.rmtree(tmpdir, ignore_errors=True))
+    return resp
 
 
 @app.post("/api/generate")

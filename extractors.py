@@ -41,7 +41,7 @@ BLOCK_MESSAGES = {
     "temu": "Temu blocked the automatic fetch (bot protection). Try again later, or use a different link for this product.",
     "etsy": "Etsy blocked the automatic fetch (bot protection). Try again later.",
     "walmart": "Walmart blocked the automatic fetch (bot protection). Try again later.",
-    "youtube": "YouTube extraction failed. Check the link and try again.",
+    "youtube": "YouTube blocked this server's request — this happens with datacenter IPs; the downloader works for the marketplace sites and the generator is unaffected.",
 }
 
 
@@ -175,6 +175,77 @@ def _embedded_images(html: str):
     return found
 
 
+# --------------------------------------------------------------------------
+# Video extraction (marketplace pages)
+# --------------------------------------------------------------------------
+
+# Direct video files embedded anywhere in the page source / JSON blobs.
+_EMBEDDED_VID_RE = re.compile(
+    r"https?://[^\s\"'\\<>]+?\.(?:mp4|webm)(?:\?[^\s\"'\\<>]*)?",
+    re.I,
+)
+
+# JSON keys AliExpress / Alibaba / Temu use for playable product videos,
+# e.g. "playUrl":"https://video-intl.aliexpress-media.com/.../x.mp4"
+_JSON_VIDEO_KEY_RE = re.compile(
+    r'"(?:playUrl|play_url|videoUrl|video_url|mp4Url|mp4_url|videoPlayUrl|'
+    r'videoSrc|mediaUrl)"\s*:\s*"([^"]+)"',
+    re.I,
+)
+
+# Hosts that serve ads / trackers, never product videos.
+_AD_HOSTS = (
+    "doubleclick.net", "googlesyndication.com", "google-analytics.com",
+    "googletagmanager.com", "amazon-adsystem.com", "ads.yahoo.com",
+    "adservice.google.com", "moatads.com", "scorecardresearch.com",
+    "facebook.net",
+)
+
+
+def _is_ad_url(url: str) -> bool:
+    low = url.lower()
+    return any(h in low for h in _AD_HOSTS)
+
+
+def _video_entry(url: str, quality: str = "Product video") -> dict:
+    ext = "webm" if ".webm" in url.lower() else "mp4"
+    return {"url": url, "kind": "video", "ext": ext, "quality": quality}
+
+
+def _embedded_videos(html: str, soup: BeautifulSoup | None = None):
+    """Collect direct product-video URLs from a marketplace page.
+
+    Sources: og:video / twitter:player meta tags, ``playUrl``-style fields
+    in the embedded JSON state blobs (how AliExpress ships its product
+    videos, usually on video-intl.aliexpress-media.com /
+    cloud.video.taobao.com / *.alicdn.com), and any other direct
+    .mp4/.webm URL in the source. Ad/tracker hosts are excluded.
+    """
+    found = []
+    if soup is not None:
+        for prop in ("og:video", "og:video:url", "og:video:secure_url",
+                     "twitter:player:stream"):
+            v = _meta_image(soup, prop)
+            if v:
+                found.append(v)
+    for m in _JSON_VIDEO_KEY_RE.finditer(html):
+        found.append(m.group(1))
+    for m in _EMBEDDED_VID_RE.finditer(html):
+        found.append(m.group(0))
+
+    videos = []
+    for raw in found:
+        u = _clean_url(raw)
+        if not u.startswith("http"):
+            continue
+        if not re.search(r"\.(?:mp4|webm)(?:\?|$)", u, re.I):
+            continue
+        if _is_ad_url(u):
+            continue
+        videos.append(_video_entry(u))
+    return _dedupe(videos)
+
+
 def _is_junk_image(url: str) -> bool:
     low = url.lower()
     junk = ("sprite", "icon", "logo", "placeholder", "grey.gif", "transparent",
@@ -214,7 +285,9 @@ def extract_from_html(html: str, page_url: str = "") -> dict:
         images.append({"url": upgrade_image_url(u), "kind": "image"})
     images = _dedupe(images)[:MAX_IMAGES]
 
-    return {"page_title": title, "images": images, "videos": []}
+    videos = _embedded_videos(html, soup)
+
+    return {"page_title": title, "images": images, "videos": videos}
 
 
 def fetch_marketplace(url: str, platform: str, session=None) -> dict:
@@ -244,17 +317,55 @@ def fetch_marketplace(url: str, platform: str, session=None) -> dict:
 # YouTube extraction (yt-dlp, no download)
 # --------------------------------------------------------------------------
 
+# Fallback chain for YouTube: datacenter IPs (e.g. Render) hit YouTube's
+# "sign in to confirm you're not a bot" wall with the default web client.
+# Other player clients often get through, so try them in order.
+_YOUTUBE_ATTEMPTS = (
+    None,  # default clients
+    {"extractor_args": {"youtube": {"player_client": ["android"]}}},
+    {"extractor_args": {"youtube": {"player_client": ["ios"]}}},
+    {"extractor_args": {"youtube": {"player_client": ["web_safari"]}}},
+)
+
+
+def _youtube_attempt_ok(info) -> bool:
+    """An attempt succeeds if it returned formats (ideally a usable mp4)."""
+    if not info:
+        return False
+    formats = info.get("formats") or []
+    if not formats:
+        return False
+    for f in formats:
+        if f.get("ext") == "mp4" and f.get("vcodec") not in (None, "none") and f.get("url"):
+            return True
+    return True  # a formats list at all still counts as a successful attempt
+
+
+def _fetch_youtube_info(url: str):
+    """Try each yt-dlp client config in turn; return info dict or None."""
+    import yt_dlp
+
+    base = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
+    for extra in _YOUTUBE_ATTEMPTS:
+        opts = dict(base)
+        if extra:
+            opts.update(extra)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception:
+            continue
+        if _youtube_attempt_ok(info):
+            return info
+    return None
+
+
 def extract_youtube(url: str) -> dict:
     try:
-        import yt_dlp
+        import yt_dlp  # noqa: F401
     except ImportError:
         raise ExtractError("yt-dlp is not installed on the server.")
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception:
-        raise ExtractError(BLOCK_MESSAGES["youtube"])
+    info = _fetch_youtube_info(url)
     if not info:
         raise ExtractError(BLOCK_MESSAGES["youtube"])
 
