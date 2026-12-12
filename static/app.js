@@ -130,6 +130,11 @@ urlInput.addEventListener("keydown", e => { if (e.key === "Enter") extractBtn.cl
 function renderResults(data) {
   document.getElementById("platformBadge").textContent = data.platform || "";
   document.getElementById("pageTitle").textContent = data.page_title || "Untitled page";
+  const note = document.getElementById("resultNote");
+  if (note) {
+    note.hidden = !data.note;
+    note.textContent = data.note || "";
+  }
   const grid = document.getElementById("imageGrid");
   const vlist = document.getElementById("videoList");
   grid.innerHTML = ""; vlist.innerHTML = "";
