@@ -89,7 +89,12 @@ function renderResults(data) {
     const a = document.createElement("a");
     a.className = "dl"; a.textContent = "⬇️ Download";
     a.href = downloadHref(img.url, name);
-    div.appendChild(im); div.appendChild(a);
+    const wm = document.createElement("button");
+    wm.className = "wm-btn"; wm.textContent = "🧽 Watermark সরাও / Remove";
+    const panel = buildCleanPanel(img.url, "image");
+    panel.hidden = true;
+    wm.addEventListener("click", () => { panel.hidden = !panel.hidden; });
+    div.appendChild(im); div.appendChild(a); div.appendChild(wm); div.appendChild(panel);
     grid.appendChild(div);
   });
 
@@ -103,8 +108,16 @@ function renderResults(data) {
     const a = document.createElement("a");
     a.className = "dl"; a.textContent = "⬇️ Download";
     a.href = downloadHref(v.url, "video-" + (v.quality || i) + "." + (v.ext || "mp4"));
-    row.appendChild(q); row.appendChild(a);
-    vlist.appendChild(row);
+    const wm = document.createElement("button");
+    wm.className = "btn small"; wm.textContent = "🧽 Watermark সরাও / Remove";
+    const wrap = document.createElement("div");
+    wrap.className = "video-wrap";
+    const panel = buildCleanPanel(v.url, "video");
+    panel.hidden = true;
+    wm.addEventListener("click", () => { panel.hidden = !panel.hidden; });
+    row.appendChild(q); row.appendChild(a); row.appendChild(wm);
+    wrap.appendChild(row); wrap.appendChild(panel);
+    vlist.appendChild(wrap);
   });
 
   results.hidden = false;
@@ -121,6 +134,112 @@ document.getElementById("downloadAllBtn").addEventListener("click", () => {
     }, i * 450);
   });
 });
+
+// ---------- watermark remover ----------
+function buildCleanPanel(mediaUrl, mediaType) {
+  const panel = document.createElement("div");
+  panel.className = "clean-panel";
+
+  const regionRow = document.createElement("div");
+  regionRow.className = "clean-row";
+  const regionSel = document.createElement("select");
+  regionSel.className = "clean-region";
+  [["bottom-right", "↘ Bottom-right"], ["bottom-left", "↙ Bottom-left"],
+   ["top-right", "↗ Top-right"], ["top-left", "↖ Top-left"]].forEach(([val, label]) => {
+    const o = document.createElement("option"); o.value = val; o.textContent = label;
+    regionSel.appendChild(o);
+  });
+  const modeSel = document.createElement("select");
+  modeSel.className = "clean-mode";
+  [["delogo", "Delogo (blend over)"], ["crop", "Crop (cut strip off)"]].forEach(([val, label]) => {
+    const o = document.createElement("option"); o.value = val; o.textContent = label;
+    modeSel.appendChild(o);
+  });
+  regionRow.appendChild(regionSel); regionRow.appendChild(modeSel);
+  panel.appendChild(regionRow);
+
+  const sizeRow = document.createElement("div");
+  sizeRow.className = "clean-row sliders";
+  function slider(label, cls, min, max, val) {
+    const wrap = document.createElement("label");
+    wrap.className = "slider-wrap";
+    const span = document.createElement("span");
+    span.textContent = label + " " + val + "%";
+    const input = document.createElement("input");
+    input.type = "range"; input.min = min; input.max = max; input.value = val;
+    input.className = cls;
+    input.addEventListener("input", () => { span.textContent = label + " " + input.value + "%"; });
+    wrap.appendChild(span); wrap.appendChild(input);
+    return wrap;
+  }
+  sizeRow.appendChild(slider("Width", "clean-w", 5, 60, 22));
+  sizeRow.appendChild(slider("Height", "clean-h", 4, 40, 12));
+  panel.appendChild(sizeRow);
+
+  const btnRow = document.createElement("div");
+  btnRow.className = "clean-row";
+  const btn = document.createElement("button");
+  btn.className = "btn primary clean-go";
+  btn.textContent = "🧽 Remove watermark";
+  const status = document.createElement("span");
+  status.className = "clean-status";
+  const out = document.createElement("a");
+  out.className = "dl clean-out";
+  out.textContent = "⬇️ Download cleaned file";
+  out.hidden = true;
+  btnRow.appendChild(btn); btnRow.appendChild(status); btnRow.appendChild(out);
+  panel.appendChild(btnRow);
+
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    out.hidden = true;
+    status.textContent = "⏳ Processing on the server — this can take a minute…";
+    try {
+      const resp = await fetch("/api/clean", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          media_url: mediaUrl,
+          media_type: mediaType,
+          region: regionSel.value,
+          mode: modeSel.value,
+          w_pct: Number(panel.querySelector(".clean-w").value),
+          h_pct: Number(panel.querySelector(".clean-h").value)
+        })
+      });
+      const ctype = resp.headers.get("Content-Type") || "";
+      if (!resp.ok || ctype.includes("application/json")) {
+        const data = await resp.json().catch(() => ({}));
+        status.textContent = "⚠️ " + (data.error || "Cleaning failed. Try again.");
+        return;
+      }
+      const blob = await resp.blob();
+      if (out.href && out.href.startsWith("blob:")) URL.revokeObjectURL(out.href);
+      out.href = URL.createObjectURL(blob);
+      out.download = mediaType === "video" ? "mediagrab-clean.mp4" : "mediagrab-clean.png";
+      out.hidden = false;
+      status.textContent = "✅ Done";
+    } catch (e) {
+      status.textContent = "⚠️ Cleaning failed. Try again.";
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  return panel;
+}
+
+const cleanLoadBtn = document.getElementById("cleanLoadBtn");
+if (cleanLoadBtn) {
+  cleanLoadBtn.addEventListener("click", () => {
+    const url = document.getElementById("cleanUrlInput").value.trim();
+    const holder = document.getElementById("cleanStandalone");
+    holder.innerHTML = "";
+    if (!url) return;
+    const lower = url.toLowerCase().split("?")[0];
+    const type = /\.(mp4|webm|mov|m4v|mkv)$/.test(lower) ? "video" : "image";
+    holder.appendChild(buildCleanPanel(url, type));
+  });
+}
 
 // ---------- generator ----------
 const genStatus = document.getElementById("genStatus");
