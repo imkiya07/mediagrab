@@ -1,0 +1,6 @@
+flask>=3.0
+gunicorn>=21.2
+yt-dlp>=2024.8.6
+requests>=2.32
+beautifulsoup4>=4.12
+pytest>=8.0
